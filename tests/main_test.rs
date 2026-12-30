@@ -15,8 +15,12 @@ use assert_cmd::cargo::cargo_bin;
 use assert_cmd::prelude::*;
 use std::env;
 use std::fs;
+use std::future::Future;
 use std::path::Path;
 use std::process::Command;
+use std::sync::OnceLock;
+
+use tokio::runtime::Runtime;
 
 fn git(pwd: &Path, args: &str) -> Command {
     let my_path = cargo_bin("git-remote-s3");
@@ -42,6 +46,12 @@ fn cmd_args(command: &mut Command, args: &str) {
     }
 }
 
+/// Run a future to completion on a runtime shared by all requests.
+fn block_on<F: Future>(f: F) -> F::Output {
+    static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+    RUNTIME.get_or_init(|| Runtime::new().unwrap()).block_on(f)
+}
+
 fn delete_object(client: &S3Client, bucket: &str, filename: &str) {
     let del_req = DeleteObjectRequest {
         bucket: bucket.to_owned(),
@@ -49,10 +59,7 @@ fn delete_object(client: &S3Client, bucket: &str, filename: &str) {
         ..Default::default()
     };
 
-    let result = client
-        .delete_object(del_req)
-        .sync()
-        .expect("Couldn't delete object");
+    let result = block_on(client.delete_object(del_req)).expect("Couldn't delete object");
     println!("{:#?}", result);
 }
 
@@ -61,7 +68,7 @@ fn list_keys_in_bucket(client: &S3Client, bucket: &str) -> Vec<String> {
         bucket: bucket.to_owned(),
         ..Default::default()
     };
-    let result = client.list_objects_v2(list_obj_req).sync();
+    let result = block_on(client.list_objects_v2(list_obj_req));
     match result {
         Ok(r) => r
             .contents
@@ -79,19 +86,17 @@ fn create_bucket(client: &S3Client, bucket: &str) {
         ..Default::default()
     };
 
-    let result = client
-        .create_bucket(create_bucket_req)
-        .sync()
-        .expect("Couldn't create bucket");
+    let result = block_on(client.create_bucket(create_bucket_req)).expect("Couldn't create bucket");
     println!("{:?}", result);
 }
 
 fn delete_bucket(client: &S3Client, bucket: &str) {
     let delete_bucket_req = DeleteBucketRequest {
         bucket: bucket.to_owned(),
+        ..Default::default()
     };
 
-    let result = client.delete_bucket(delete_bucket_req).sync();
+    let result = block_on(client.delete_bucket(delete_bucket_req));
     println!("{:?}", result);
 }
 

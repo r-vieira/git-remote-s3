@@ -7,10 +7,30 @@ use rusoto_s3::{
 };
 
 use std::fs::{File, OpenOptions};
-use std::io::{copy, Read};
+use std::future::Future;
+use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::OnceLock;
+
+use tokio::io::AsyncReadExt;
+use tokio::runtime::{Builder, Runtime};
 
 use super::errors::*;
+
+/// Run a future to completion on a shared runtime. The runtime must outlive
+/// individual requests, as the http client's pooled connections are tied to it.
+fn block_on<F: Future>(f: F) -> F::Output {
+    static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .expect("failed to start tokio runtime")
+        })
+        .block_on(f)
+}
 
 #[derive(Debug)]
 pub struct Key {
@@ -24,17 +44,25 @@ pub fn get(s3: &S3Client, o: &Key, f: &Path) -> Result<GetObjectOutput> {
         key: o.key.to_owned(),
         ..Default::default()
     };
-    let mut result = s3
-        .get_object(req)
-        .sync()
-        .chain_err(|| "couldn't get item")?;
+    let mut result = block_on(s3.get_object(req)).chain_err(|| "couldn't get item")?;
     let body = result.body.take().chain_err(|| "no body")?;
     let mut target = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(f)
         .chain_err(|| "open failed")?;
-    copy(&mut body.into_blocking_read(), &mut target).chain_err(|| "copy failed")?;
+    block_on(async {
+        let mut body = body.into_async_read();
+        let mut buf = vec![0; 64 * 1024];
+        loop {
+            let n = body.read(&mut buf).await?;
+            if n == 0 {
+                return Ok::<_, std::io::Error>(());
+            }
+            target.write_all(&buf[..n])?;
+        }
+    })
+    .chain_err(|| "copy failed")?;
     Ok(result)
 }
 
@@ -48,9 +76,7 @@ pub fn put(s3: &S3Client, f: &Path, o: &Key) -> Result<PutObjectOutput> {
         body: Some(contents.into()),
         ..Default::default()
     };
-    s3.put_object(req)
-        .sync()
-        .chain_err(|| "Couldn't PUT object")
+    block_on(s3.put_object(req)).chain_err(|| "Couldn't PUT object")
 }
 
 pub fn del(s3: &S3Client, o: &Key) -> Result<DeleteObjectOutput> {
@@ -59,9 +85,7 @@ pub fn del(s3: &S3Client, o: &Key) -> Result<DeleteObjectOutput> {
         key: o.key.to_owned(),
         ..Default::default()
     };
-    s3.delete_object(req)
-        .sync()
-        .chain_err(|| "Couldn't DELETE object")
+    block_on(s3.delete_object(req)).chain_err(|| "Couldn't DELETE object")
 }
 
 pub fn list(s3: &S3Client, k: &Key) -> Result<ListObjectsV2Output> {
@@ -70,7 +94,5 @@ pub fn list(s3: &S3Client, k: &Key) -> Result<ListObjectsV2Output> {
         prefix: Some(k.key.to_owned()),
         ..Default::default()
     };
-    s3.list_objects_v2(list_obj_req)
-        .sync()
-        .chain_err(|| "Couldn't list items in bucket")
+    block_on(s3.list_objects_v2(list_obj_req)).chain_err(|| "Couldn't list items in bucket")
 }
